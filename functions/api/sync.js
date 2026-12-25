@@ -33,17 +33,18 @@ export async function onRequestPost(context) {
     return json({ error: 'Invalid sync payload.' }, 400);
   }
   const expectedUpdatedAt = normalizeTimestamp(body.expectedUpdatedAt);
-  if (expectedUpdatedAt === null) return json({ error: 'Invalid sync version.' }, 400);
+  if (expectedUpdatedAt === null || expectedUpdatedAt >= Number.MAX_SAFE_INTEGER) return json({ error: 'Invalid sync version.' }, 400);
 
-  const updatedAt = Date.now();
-  const result = await context.env.WORDS_DB.prepare(
-    `INSERT INTO sync_blobs(code,payload,updated_at)
-     VALUES(?,?,?)
-     ON CONFLICT(code) DO UPDATE SET
-       payload=excluded.payload,
-       updated_at=excluded.updated_at
-     WHERE sync_blobs.updated_at = ?`
-  ).bind(body.key, body.payload, updatedAt, expectedUpdatedAt).run();
+  // A wall-clock timestamp alone may repeat or move backwards. The version
+  // must advance on every accepted compare-and-swap, even in the same millisecond.
+  const updatedAt = Math.max(Date.now(), expectedUpdatedAt + 1);
+  const result = expectedUpdatedAt === 0
+    ? await context.env.WORDS_DB.prepare(
+        'INSERT INTO sync_blobs(code,payload,updated_at) VALUES(?,?,?) ON CONFLICT(code) DO NOTHING'
+      ).bind(body.key, body.payload, updatedAt).run()
+    : await context.env.WORDS_DB.prepare(
+        'UPDATE sync_blobs SET payload=?, updated_at=? WHERE code=? AND updated_at=?'
+      ).bind(body.payload, updatedAt, body.key, expectedUpdatedAt).run();
 
   if ((result?.meta?.changes ?? 0) === 0) {
     const current = await context.env.WORDS_DB.prepare(
