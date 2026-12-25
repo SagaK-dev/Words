@@ -64,11 +64,17 @@ function memoryDb() {
               return { updated_at:row.updated_at };
             },
             async run() {
-              if (!sql.startsWith('INSERT')) throw new Error('Unexpected SQL');
-              const [code, payload, updatedAt, expected] = args;
+              if (sql.startsWith('INSERT')) {
+                const [code, payload, updatedAt] = args;
+                if (rows.has(code)) return { meta:{ changes:0 } };
+                rows.set(code,{ payload, updated_at:updatedAt });
+                return { meta:{ changes:1 } };
+              }
+              if (!sql.startsWith('UPDATE')) throw new Error('Unexpected SQL');
+              const [payload, updatedAt, code, expected] = args;
               const current = rows.get(code);
-              if (current && current.updated_at !== expected) return { meta:{ changes:0 } };
-              rows.set(code, { payload, updated_at:updatedAt });
+              if (!current || current.updated_at !== expected) return { meta:{ changes:0 } };
+              rows.set(code,{ payload, updated_at:updatedAt });
               return { meta:{ changes:1 } };
             },
           };
@@ -77,3 +83,24 @@ function memoryDb() {
     },
   };
 }
+
+test('versions advance despite equal or backward clocks', async (t) => {
+  let now=100;
+  t.mock.method(Date,'now',()=>now);
+  const db=memoryDb();
+  const push=(payload,expectedUpdatedAt)=>onRequestPost(context(db,{operation:'push',key,payload,expectedUpdatedAt}));
+  const first=await push('first',0);assert.equal(first.status,200);
+  const firstBody=await first.json();
+  const second=await push('second',firstBody.updatedAt);assert.equal(second.status,200);
+  const secondBody=await second.json(); assert.ok(secondBody.updatedAt>firstBody.updatedAt);
+  assert.equal((await push('stale',firstBody.updatedAt)).status,409);
+  now=99;
+  const third=await push('third',secondBody.updatedAt);assert.equal(third.status,200);
+  assert.ok((await third.json()).updatedAt>secondBody.updatedAt);
+});
+test('nonzero version cannot create a missing cloud record', async()=>{
+  const db=memoryDb();
+  const result=await onRequestPost(context(db,{operation:'push',key,payload:'stale',expectedUpdatedAt:123}));
+  assert.equal(result.status,409);
+  assert.equal((await onRequestPost(context(db,{operation:'pull',key}))).status,404);
+});
